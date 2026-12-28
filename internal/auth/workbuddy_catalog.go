@@ -370,6 +370,10 @@ func DiscoverWorkBuddyModels(ctx context.Context) ([]WorkBuddyModel, string, err
 		return nil, "", perr
 	}
 	storeWorkBuddyModels(models)
+	if !workbuddySameAccount(sess) {
+		resetWorkBuddyCatalog()
+		return nil, "", errors.New("WorkBuddy isn't signed in")
+	}
 	return models, "remote", nil
 }
 

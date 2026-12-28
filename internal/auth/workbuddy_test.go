@@ -181,3 +181,147 @@ func TestWorkBuddyErrorsDoNotEchoSecrets(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestWorkBuddySignOutRemovesSessionAndCaches(t *testing.T) {
+	var calls atomic.Int32
+	setupWorkBuddyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch r.URL.Path {
+		case "/v3/config":
+			_, _ = w.Write(workbuddyJSON(map[string]any{"models": []any{map[string]any{"id": "hy3", "name": "Hy3", "supportsToolCall": true}}}, 0, 200))
+		case "/billing/meter/get-user-resource-summary":
+			_, _ = w.Write(workbuddyJSON(creditSummary(creditPkg(100, 80, 20)), 0, 200))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	writeWorkBuddySession(t, liveSession())
+	ctx := context.Background()
+	if _, _, err := DiscoverWorkBuddyModels(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WorkBuddyUsage(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+
+	if err := SignOutWorkBuddy(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(WorkBuddyAccountPath()); !os.IsNotExist(err) {
+		t.Fatalf("session file still present: %v", err)
+	}
+	if WorkBuddyStatus().SignedIn || WorkBuddySignedIn() {
+		t.Fatal("status still reports a session")
+	}
+	if _, ok := cachedWorkBuddyModels(); ok {
+		t.Fatal("catalog cache survived logout")
+	}
+	workbuddyCredits.mu.Lock()
+	cached := workbuddyCredits.ok
+	workbuddyCredits.mu.Unlock()
+	if cached {
+		t.Fatal("credit cache survived logout")
+	}
+	if _, err := WorkBuddyAuthFor(ctx, false); err == nil {
+		t.Fatal("auth succeeded after logout")
+	}
+	if _, err := WorkBuddyUsage(ctx, false); err == nil {
+		t.Fatal("credits succeeded after logout")
+	}
+	if calls.Load() != before {
+		t.Fatal("logout or later reads reached WorkBuddy")
+	}
+}
+
+func TestWorkBuddyRefreshDoesNotRestoreLoggedOutSession(t *testing.T) {
+	setupWorkBuddyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		// Simulate `agy-byom workbuddy logout` from another process.
+		_ = os.Remove(WorkBuddyAccountPath())
+		_, _ = w.Write(workbuddyJSON(map[string]any{"accessToken": "NEW_ACCESS", "refreshToken": "NEW_REFRESH", "expiresIn": 3600, "domain": "www.workbuddy.ai"}, 0, 200))
+	})
+	sess := liveSession()
+	sess.Expires = time.Now().Add(30 * time.Second).UnixMilli()
+	writeWorkBuddySession(t, sess)
+	if _, err := WorkBuddyAuthFor(context.Background(), false); err == nil {
+		t.Fatal("refresh returned a session after logout")
+	}
+	if WorkBuddySignedIn() {
+		t.Fatal("refresh recreated the session file after logout")
+	}
+}
+
+func TestWorkBuddyRefreshKeepsReplacementSession(t *testing.T) {
+	setupWorkBuddyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		other := liveSession()
+		other.Access, other.Refresh, other.UserID = "OTHER_ACCESS", "OTHER_REFRESH", "user-2"
+		_ = saveWorkBuddySession(other)
+		_, _ = w.Write(workbuddyJSON(map[string]any{"accessToken": "NEW_ACCESS", "refreshToken": "NEW_REFRESH", "expiresIn": 3600, "domain": "www.workbuddy.ai"}, 0, 200))
+	})
+	writeWorkBuddySession(t, liveSession())
+	got, err := WorkBuddyAuthFor(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := readWorkBuddySession()
+	if err != nil || got.UserID != "user-2" || stored.Access != "OTHER_ACCESS" {
+		t.Fatalf("replacement session was overwritten: got=%s stored=%s err=%v", got.UserID, stored.UserID, err)
+	}
+}
+
+func TestWorkBuddyRevokedRefreshFails(t *testing.T) {
+	setupWorkBuddyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(workbuddyJSON(nil, 12153, 401))
+	})
+	writeWorkBuddySession(t, liveSession())
+	_, err := WorkBuddyAuthFor(context.Background(), true)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("revoked refresh err = %v", err)
+	}
+	stored, rerr := readWorkBuddySession()
+	if rerr != nil || stored.Access != "ACCESS" {
+		t.Fatalf("failed refresh changed the stored session: %v", rerr)
+	}
+}
+
+func TestWorkBuddySignInSignOutClearsStatus(t *testing.T) {
+	setupWorkBuddyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/plugin/auth/state":
+			_, _ = w.Write(workbuddyJSON(map[string]any{"authUrl": "https://www.workbuddy.ai/login?state=s", "state": "s"}, 0, 200))
+		case "/v2/plugin/auth/token":
+			_, _ = w.Write(workbuddyJSON(map[string]any{"accessToken": "NEW_ACCESS", "refreshToken": "NEW_REFRESH", "expiresIn": 3600, "domain": "www.workbuddy.ai"}, 0, 200))
+		case "/v2/plugin/login/account":
+			_, _ = w.Write(workbuddyJSON(map[string]any{"uid": "user-1"}, 0, 200))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	m := NewWorkBuddySignIn()
+	signIn := func() {
+		t.Helper()
+		if _, err := m.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for m.Status().State != "done" {
+			if time.Now().After(deadline) {
+				t.Fatalf("sign-in did not finish: %+v", m.Status())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	signIn()
+	st, err := m.SignOut()
+	if err != nil || st.SignedIn || st.User != "" || st.State != "idle" {
+		t.Fatalf("sign-out status = %+v err=%v", st, err)
+	}
+
+	signIn()
+	_ = os.Remove(WorkBuddyAccountPath()) // logout from the CLI
+	if st := m.Status(); st.SignedIn || st.User != "" || st.State != "idle" {
+		t.Fatalf("status after external logout = %+v", st)
+	}
+}

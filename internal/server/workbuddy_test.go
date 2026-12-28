@@ -441,4 +441,21 @@ func TestWorkBuddyUsageRoute(t *testing.T) {
 	if acct == nil || acct["creditsRemaining"] != 80.0 || acct["planName"] != "Synthetic plan" {
 		t.Fatalf("account = %v", acct)
 	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/workbuddy/signout", strings.NewReader("{}"))
+	req.Host = "127.0.0.1:24180"
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	var signedOut struct {
+		OK     bool                       `json:"ok"`
+		Status auth.WorkBuddySignInStatus `json:"status"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &signedOut)
+	if rec.Code != http.StatusOK || !signedOut.OK || signedOut.Status.SignedIn || signedOut.Status.User != "" {
+		t.Fatalf("signout = %d %s", rec.Code, rec.Body.String())
+	}
+	if auth.WorkBuddySignedIn() {
+		t.Fatal("signout left the WorkBuddy session file")
+	}
 }

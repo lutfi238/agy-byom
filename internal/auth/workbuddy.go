@@ -641,17 +641,18 @@ func WorkBuddySignedIn() bool {
 
 // SignOutWorkBuddy forgets the local WorkBuddy session.
 func SignOutWorkBuddy() error {
-	clearWorkBuddyAuthCache()
-	resetWorkBuddyCatalog()
-	resetWorkBuddyCredits()
 	ctx, cancel := context.WithTimeout(context.Background(), workbuddyStoreLockTimeout)
 	defer cancel()
-	return withWorkBuddyStoreLock(ctx, func() error {
+	err := withWorkBuddyStoreLock(ctx, func() error {
 		if err := os.Remove(workbuddyAccountPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		return nil
 	})
+	clearWorkBuddyAuthCache()
+	resetWorkBuddyCatalog()
+	resetWorkBuddyCredits()
+	return err
 }
 
 func refreshWorkBuddy(ctx context.Context, sess WorkBuddySession) (WorkBuddySession, error) {
@@ -696,6 +697,8 @@ func WorkBuddyAuthFor(ctx context.Context, stale bool) (WorkBuddySession, error)
 	})
 	if err != nil {
 		clearWorkBuddyAuthCacheLocked()
+		resetWorkBuddyCatalog()
+		resetWorkBuddyCredits()
 		return WorkBuddySession{}, err
 	}
 	if workbuddyAuthCache.ok && workbuddyAuthCache.sess.Access != sess.Access {
@@ -712,13 +715,48 @@ func WorkBuddyAuthFor(ctx context.Context, stale bool) (WorkBuddySession, error)
 	if rerr != nil {
 		return WorkBuddySession{}, rerr
 	}
-	saveErr := withWorkBuddyStoreLock(ctx, func() error { return saveWorkBuddySession(refreshed) })
+	// Another process (for example `agy-byom workbuddy logout`) may have
+	// removed or replaced the session while the refresh was in flight.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workbuddyStoreLockTimeout)
+	defer cancel()
+	var current WorkBuddySession
+	replaced := false
+	saveErr := withWorkBuddyStoreLock(saveCtx, func() error {
+		stored, rerr := readWorkBuddySession()
+		if rerr != nil {
+			replaced = true
+			return rerr
+		}
+		if stored.Access != sess.Access || stored.Refresh != sess.Refresh {
+			current, replaced = stored, true
+			return nil
+		}
+		return saveWorkBuddySession(refreshed)
+	})
+	if replaced {
+		if saveErr != nil {
+			clearWorkBuddyAuthCacheLocked()
+			resetWorkBuddyCatalog()
+			resetWorkBuddyCredits()
+			return WorkBuddySession{}, saveErr
+		}
+		workbuddyAuthCache.sess, workbuddyAuthCache.ok = current, true
+		return current, nil
+	}
 	if saveErr != nil {
 		// Token is valid for this request; persistence failure is reported by callers via status if needed.
 		_ = saveErr
 	}
 	workbuddyAuthCache.sess, workbuddyAuthCache.ok = refreshed, true
 	return refreshed, nil
+}
+
+// workbuddySameAccount reports whether the stored session still belongs to
+// the account that started a read, so a late response cannot refill caches
+// after logout.
+func workbuddySameAccount(sess WorkBuddySession) bool {
+	stored, err := readWorkBuddySession()
+	return err == nil && stored.UserID == sess.UserID && stored.Domain == sess.Domain && stored.EnterpriseID == sess.EnterpriseID
 }
 
 func clearWorkBuddyAuthCacheLocked() {

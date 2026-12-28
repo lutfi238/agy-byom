@@ -139,6 +139,10 @@ func WorkBuddyUsage(ctx context.Context, force bool) (WorkBuddyCredits, error) {
 	}
 
 	snap, err := fetchWorkBuddyCredits(ctx, sess, now)
+	if !workbuddySameAccount(sess) {
+		resetWorkBuddyCredits()
+		return WorkBuddyCredits{}, errors.New("WorkBuddy isn't signed in")
+	}
 	if err != nil {
 		if have && workbuddyCreditsPermitStale(err) {
 			cached.Source = "cache"
@@ -154,6 +158,10 @@ func WorkBuddyUsage(ctx context.Context, force bool) (WorkBuddyCredits, error) {
 	workbuddyCredits.snap = snap
 	workbuddyCredits.ok = true
 	workbuddyCredits.mu.Unlock()
+	if !workbuddySameAccount(sess) {
+		resetWorkBuddyCredits()
+		return WorkBuddyCredits{}, errors.New("WorkBuddy isn't signed in")
+	}
 	snap.Source = "remote"
 	return snap, nil
 }

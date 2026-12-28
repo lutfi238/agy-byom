@@ -29,6 +29,7 @@ type WorkBuddySignIn struct {
 	mu     sync.Mutex
 	st     WorkBuddySignInStatus
 	cancel context.CancelFunc
+	gen    uint64
 }
 
 // NewWorkBuddySignIn returns a sign-in that is not running.
@@ -39,6 +40,12 @@ func NewWorkBuddySignIn() *WorkBuddySignIn {
 func (m *WorkBuddySignIn) statusLocked() WorkBuddySignInStatus {
 	st := m.st
 	st.SignedIn = WorkBuddySignedIn()
+	if !st.SignedIn {
+		st.User = ""
+		if st.State == "done" {
+			st.State = "idle"
+		}
+	}
 	return st
 }
 
@@ -64,18 +71,21 @@ func (m *WorkBuddySignIn) Start() (WorkBuddySignInStatus, error) {
 	}
 	loginCtx, loginCancel := context.WithTimeout(context.Background(), workbuddyLoginTimeoutDur)
 	m.cancel = loginCancel
+	m.gen++
 	m.st = WorkBuddySignInStatus{State: "waiting", URL: authURL, SignedIn: WorkBuddySignedIn()}
-	go m.poll(loginCtx, state)
+	go m.poll(loginCtx, loginCancel, m.gen, state)
 	return m.st, nil
 }
 
-func (m *WorkBuddySignIn) poll(ctx context.Context, state string) {
+func (m *WorkBuddySignIn) poll(ctx context.Context, cancel context.CancelFunc, gen uint64, state string) {
 	sess, err := finishWorkBuddyLogin(ctx, state)
+	defer cancel()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.st.State != "waiting" && m.st.State != "finishing" {
+	if gen != m.gen || (m.st.State != "waiting" && m.st.State != "finishing") {
 		return
 	}
+	m.cancel = nil
 	if err != nil {
 		stateName := "failed"
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
@@ -104,6 +114,21 @@ func (m *WorkBuddySignIn) Cancel() WorkBuddySignInStatus {
 		m.st = WorkBuddySignInStatus{State: "canceled", SignedIn: WorkBuddySignedIn()}
 	}
 	return m.statusLocked()
+}
+
+// SignOut cancels any pending sign-in, forgets the local session, and resets
+// the sign-in status.
+func (m *WorkBuddySignIn) SignOut() (WorkBuddySignInStatus, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
+	m.gen++
+	m.st = WorkBuddySignInStatus{State: "idle"}
+	err := SignOutWorkBuddy()
+	return m.statusLocked(), err
 }
 
 func startWorkBuddyAuthState(ctx context.Context) (state, authURL string, err error) {
@@ -177,10 +202,17 @@ func finishWorkBuddyLogin(ctx context.Context, state string) (WorkBuddySession, 
 	if err != nil {
 		return WorkBuddySession{}, err
 	}
-	if err := withWorkBuddyStoreLock(ctx, func() error { return saveWorkBuddySession(sess) }); err != nil {
+	if err := withWorkBuddyStoreLock(ctx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return saveWorkBuddySession(sess)
+	}); err != nil {
 		return WorkBuddySession{}, err
 	}
 	clearWorkBuddyAuthCache()
+	resetWorkBuddyCatalog()
+	resetWorkBuddyCredits()
 	return sess, nil
 }
 

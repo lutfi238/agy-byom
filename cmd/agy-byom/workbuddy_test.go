@@ -97,4 +97,12 @@ func TestWorkBuddyLoginJSONExposesURLWithoutTokens(t *testing.T) {
 	if !strings.Contains(stdout, `"signedIn": true`) && !strings.Contains(stdout, `"signedIn":true`) {
 		t.Fatalf("login --json missing success object: %s", stdout)
 	}
+
+	stdout, stderr, err = runCLI(t, func() error { return cmdWorkBuddy([]string{"logout", "--json"}) })
+	if err != nil || !strings.Contains(stdout, `"signedIn":false`) {
+		t.Fatalf("logout --json: %v stdout=%s stderr=%s", err, stdout, stderr)
+	}
+	if auth.WorkBuddySignedIn() {
+		t.Fatal("logout left the WorkBuddy session file")
+	}
 }

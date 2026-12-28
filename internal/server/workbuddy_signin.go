@@ -31,12 +31,12 @@ func (s *Server) handleWorkBuddySignInCancel(w http.ResponseWriter, _ *http.Requ
 }
 
 func (s *Server) handleWorkBuddySignOut(w http.ResponseWriter, _ *http.Request) {
-	s.workbuddySignIn.Cancel()
-	if err := auth.SignOutWorkBuddy(); err != nil {
+	st, err := s.workbuddySignIn.SignOut()
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.workbuddySignIn.Status()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
 }
 
 // handleWorkBuddyUsage reports personal-account WorkBuddy credits and
